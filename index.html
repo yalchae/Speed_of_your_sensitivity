@@ -150,28 +150,23 @@
         supabaseClient = null;
       }
     }
-    // 점수 저장: 이름 고유 + 기존보다 높을 때만 갱신
+    // 점수 저장: 이름 고유 + 기존보다 높을 때만 갱신 (RPC 우선, 폴백 업서트)
     async function supaSaveScore(name, sc){
       if (!supabaseClient) return false;
       try {
-        // 1) 서버 함수가 있으면 사용 (가장 안전/간결)
         const { error: rpcError } = await supabaseClient.rpc('submit_score', { p_name: name, p_score: sc });
         if (!rpcError) return true;
-        // 함수가 없으면 아래 폴백
-        console.warn("[Supabase] rpc submit_score not available, fallback to client-side upsert:", rpcError.message);
+        console.warn("[Supabase] rpc submit_score not available, fallback:", rpcError.message);
       } catch(e){
-        // continue fallback
         console.warn("[Supabase] rpc error, fallback:", e.message || e);
       }
       try {
-        // 2) 현재 점수 조회
         const { data: existing, error: selErr } = await supabaseClient
           .from('scores').select('score').eq('name', name).maybeSingle();
         if (selErr) throw selErr;
         if (existing && typeof existing.score === 'number' && existing.score >= sc) {
-          return true; // 이미 더 높음 → 아무 것도 안 함
+          return true;
         }
-        // 3) 더 높으면 업서트 (name unique 필요)
         const { error: upErr } = await supabaseClient
           .from('scores')
           .upsert({ name, score: sc }, { onConflict: 'name' });
