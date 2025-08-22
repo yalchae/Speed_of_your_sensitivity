@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
   <title>순발력 게임</title>
   <!-- Supabase 프로젝트 접속 정보 (사용자 제공) -->
   <script>
@@ -18,7 +18,8 @@
     }
     html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg);
       font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", Roboto, "Segoe UI", Arial, sans-serif;
-      -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+      -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+      overflow: hidden; overscroll-behavior: none; touch-action: manipulation; }
     * { box-sizing: border-box; }
     button, input { font: inherit; color: var(--fg); background: transparent; border: 1px solid var(--outline);
       border-radius: var(--radius); padding: 12px 16px; outline: none; }
@@ -62,6 +63,13 @@
       font-variant-numeric: tabular-nums; font-weight: 800; letter-spacing:.03em; }
     .orb{ position:absolute; border-radius:9999px; box-shadow:0 8px 28px rgba(255,255,255,0.08), inset 0 0 0 1px rgba(0,0,0,0.2); touch-action:manipulation; display:block; }
     .orb.white{ background: var(--fg); } .orb.red{ background: var(--accent-red); }
+    /* 득점 플로팅 텍스트 */
+    .float-score{
+      position:absolute; left:0; top:0; transform: translate(-50%, -10px);
+      font-weight:800; font-variant-numeric: tabular-nums; pointer-events:none;
+      opacity:1; transition: transform 1s ease, opacity 1s ease;
+      color:#fff; text-shadow: 0 2px 6px rgba(0,0,0,.35);
+    }
     .overlay{ position:absolute; inset:0; background: rgba(0,0,0,0.55); display:grid; place-items:center; backdrop-filter: blur(2px); }
     .overlay.hidden{ display:none; }
     .dialog{ width:min(92vw,420px); background: rgba(255,255,255,0.03); border:1px solid var(--outline); border-radius: var(--radius);
@@ -113,6 +121,7 @@
         <div class="dialog">
           <h3 style="margin:0;">게임 종료</h3>
           <div>최종 점수: <strong id="finalScore">0</strong></div>
+          <div id="saveStatus" style="font-size:12px;color:#e6e6e6;"></div>
           <div class="actions" style="display:flex; gap:12px; justify-content:center; margin-top:8px;">
             <button id="retryBtn">다시 하기</button>
             <button id="goMainBtn">메인메뉴로</button>
@@ -123,13 +132,21 @@
   </div>
 
   <script>
+    // ===== 모바일 스크롤/줌 방지 =====
+    (function preventScroll(){
+      const stop = e => { e.preventDefault(); };
+      document.addEventListener('touchmove', stop, { passive: false });
+      document.addEventListener('gesturestart', stop, { passive: false });
+      document.addEventListener('dblclick', stop, { passive: false });
+    })();
+
     // ===== 유틸 =====
     const $  = s => document.querySelector(s);
     const $$ = s => document.querySelectorAll(s);
     const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
     const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
-    // ===== Supabase =====
+    // ===== Supabase: 로드 보장 =====
     let supabaseClient = null;
     function supaEnabled(){
       return typeof SUPABASE_URL === "string" && SUPABASE_URL.startsWith("https://")
@@ -138,47 +155,40 @@
     }
     function initSupabase(){
       if (supaEnabled()) {
-        try {
-          supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-          console.log("[Supabase] initialized");
-        } catch (e) {
-          console.warn("[Supabase] init failed:", e);
-          supabaseClient = null;
-        }
-      } else {
-        console.log("[Supabase] disabled (using local ranking)");
-        supabaseClient = null;
-      }
+        try { supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY); }
+        catch { supabaseClient = null; }
+      } else { supabaseClient = null; }
     }
-    // 점수 저장: 이름 고유 + 기존보다 높을 때만 갱신 (RPC 우선, 폴백 업서트)
+    async function ensureSupabaseReady(timeoutMs=5000){
+      const start = performance.now();
+      while (!window.supabase) {
+        if (performance.now() - start > timeoutMs) break;
+        await new Promise(r=>setTimeout(r,100));
+      }
+      if (!supabaseClient && window.supabase) initSupabase();
+      return !!supabaseClient;
+    }
     async function supaSaveScore(name, sc){
-      if (!supabaseClient) return false;
+      const ok = await ensureSupabaseReady();
+      if (!ok) return false;
       try {
         const { error: rpcError } = await supabaseClient.rpc('submit_score', { p_name: name, p_score: sc });
         if (!rpcError) return true;
-        console.warn("[Supabase] rpc submit_score not available, fallback:", rpcError.message);
-      } catch(e){
-        console.warn("[Supabase] rpc error, fallback:", e.message || e);
-      }
+      } catch {}
       try {
         const { data: existing, error: selErr } = await supabaseClient
           .from('scores').select('score').eq('name', name).maybeSingle();
         if (selErr) throw selErr;
-        if (existing && typeof existing.score === 'number' && existing.score >= sc) {
-          return true;
-        }
+        if (existing && typeof existing.score === 'number' && existing.score >= sc) return true;
         const { error: upErr } = await supabaseClient
-          .from('scores')
-          .upsert({ name, score: sc }, { onConflict: 'name' });
+          .from('scores').upsert({ name, score: sc }, { onConflict: 'name' });
         if (upErr) throw upErr;
         return true;
-      } catch (e) {
-        console.warn("[Supabase] save (fallback) failed:", e.message || e);
-        return false;
-      }
+      } catch { return false; }
     }
     async function supaFetchTop(limit=20){
-      if (!supabaseClient) return null;
+      const ok = await ensureSupabaseReady();
+      if (!ok) return null;
       try {
         const { data, error } = await supabaseClient
           .from("scores")
@@ -188,10 +198,7 @@
           .limit(limit);
         if (error) throw error;
         return data || [];
-      } catch (e) {
-        console.warn("[Supabase] select failed:", e.message || e);
-        return null;
-      }
+      } catch { return null; }
     }
 
     // ===== 상태 =====
@@ -201,7 +208,7 @@
       score: $('#score'), best: $('#best'), menuBtn: $('#menuBtn'), resumeBtn: $('#resumeBtn'), toMainBtn: $('#toMainBtn'),
       pauseOverlay: $('#pauseOverlay'), gameArea: $('#gameArea'), rankList: $('#rankList'),
       timerBox: $('#timerBox'), gameOverOverlay: $('#gameOverOverlay'), finalScore: $('#finalScore'),
-      retryBtn: $('#retryBtn'), goMainBtn: $('#goMainBtn'),
+      retryBtn: $('#retryBtn'), goMainBtn: $('#goMainBtn'), saveStatus: $('#saveStatus'),
     };
 
     let running=false, paused=false, playerName='', score=0, bestScore=0, spawnTimerId=null;
@@ -231,6 +238,21 @@
       clearTimeout(timerTimeoutId); timerTimeoutId=setTimeout(()=>{ if(!running) return; gameOver(); }, timerRemainMs+5); }
     function clearRoundTimer(){ clearInterval(timerIntervalId); timerIntervalId=null; clearTimeout(timerTimeoutId); timerTimeoutId=null; }
 
+    // 득점 플로팅 텍스트
+    function showFloatScore(text, cx, topY){
+      const el = document.createElement('div');
+      el.className = 'float-score';
+      el.textContent = text;
+      el.style.left = cx + 'px';
+      el.style.top  = Math.max(0, topY - 8) + 'px';
+      els.gameArea.appendChild(el);
+      requestAnimationFrame(()=>{
+        el.style.transform = 'translate(-50%, -26px)';
+        el.style.opacity = '0';
+      });
+      setTimeout(()=>{ try{ el.remove(); }catch{} }, 1000);
+    }
+
     function startGame(){
       playerName=(els.inputName.value || localStorage.getItem(NAME_KEY) || 'Guest').trim() || 'Guest';
       localStorage.setItem(NAME_KEY, playerName);
@@ -248,8 +270,9 @@
       running=false; paused=false; clearTimeout(spawnTimerId); spawnTimerId=null; clearRoundTimer();
       if (score>getBest(playerName)) setBest(playerName, score);
       clearAllOrbs();
-      await supaSaveScore(playerName, score); // 글로벌 랭킹 제출 (이름당 최고만 유지)
+      const ok = await supaSaveScore(playerName, score);
       els.finalScore.textContent=String(score);
+      els.saveStatus.textContent = ok ? '서버 저장 성공' : '서버 저장 실패';
       els.gameOverOverlay.classList.remove('hidden');
     }
 
@@ -269,6 +292,11 @@
       resumeRoundTimer(); scheduleNextSpawn(220);
     }
 
+    // ===== 스폰 (요청 변경: 수명 & 크기 스케일만 수정) =====
+    const SIZE_SCALE = 2;        // ★ 기존 대비 2배
+    const LIFE_RED_MS = 400;     // ★ 빨강 0.4s
+    const LIFE_WHITE_MS = 500;   // ★ 흰색 0.5s
+
     function scheduleNextSpawn(delay=randInt(300,800)){
       if (!running || paused) return;
       clearTimeout(spawnTimerId);
@@ -276,9 +304,16 @@
     }
     function spawnOrb(){
       const area=els.gameArea, rect=area.getBoundingClientRect(), minDim=Math.min(rect.width, rect.height);
-      const whiteSize=Math.max(parseInt(getComputedStyle(document.documentElement).getPropertyValue('--tap-min')), Math.round(minDim*0.10));
-      const redSize=Math.round(whiteSize*0.78);
-      const isRed = Math.random()<0.30; const size=isRed?redSize:whiteSize; const life=isRed?300:500;
+      // 기본 크기에 스케일 적용
+      const baseWhite = Math.max(parseInt(getComputedStyle(document.documentElement).getPropertyValue('--tap-min')), Math.round(minDim*0.10));
+      const baseRed   = Math.round(baseWhite * 0.78);
+      const whiteSize = Math.round(baseWhite * SIZE_SCALE);
+      const redSize   = Math.round(baseRed   * SIZE_SCALE);
+
+      const isRed = Math.random()<0.30;
+      const size = isRed ? redSize : whiteSize;
+      const life = isRed ? LIFE_RED_MS : LIFE_WHITE_MS;
+
       const maxX=Math.max(0, rect.width-size), maxY=Math.max(0, rect.height-size);
       const left=Math.floor(Math.random()*(maxX+1)), top=Math.floor(Math.random()*(maxY+1));
       const el=document.createElement('div'); el.className='orb '+(isRed?'red':'white');
@@ -289,7 +324,18 @@
       activeOrbs.add(orb);
       const onTimeout=()=>{ if(!running||paused||orb.hit) return; orb.removeNow(); };
       orb.timeoutId=setTimeout(onTimeout, life);
-      el.addEventListener('pointerdown', ()=>{ if(!running||paused||orb.hit) return; orb.hit=true; score += isRed?50:10; if(score>bestScore){bestScore=score;} updateHUD(); clearTimeout(orb.timeoutId); orb.removeNow(); }, { once:true });
+
+      el.addEventListener('pointerdown', ()=>{
+        if(!running||paused||orb.hit) return;
+        orb.hit=true;
+        const gained = isRed ? 50 : 10;
+        score += gained;
+        if(score>bestScore){bestScore=score;}
+        updateHUD();
+        showFloatScore('+'+gained, left + size/2, top);
+        clearTimeout(orb.timeoutId);
+        orb.removeNow();
+      }, { once:true });
     }
     function clearAllOrbs(){ activeOrbs.forEach(orb=>orb.cleanup()); activeOrbs.clear(); }
 
@@ -302,8 +348,7 @@
         const sc=document.createElement('div'); sc.className='score'; sc.textContent=s;
         li.append(r,name,sc); els.rankList.appendChild(li);
       };
-      let rows=null;
-      if (supabaseClient){ rows = await supaFetchTop(20); }
+      let rows=await supaFetchTop(20);
       if (rows && rows.length){
         rows.forEach((it,idx)=>addRow(idx+1, it.name ?? 'Player', it.score ?? 0));
       } else {
